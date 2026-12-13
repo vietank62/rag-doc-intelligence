@@ -6,3 +6,4 @@ sentence-transformers
 pymupdf
 rank-bm25
 ragas
+pymupdf4llm
