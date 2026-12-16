@@ -41,44 +41,86 @@ def build_prompt(question: str, chunks: list[dict]) -> str:
     return f"Tài liệu:\n\n{context}\n\nCâu hỏi: {question}"
 
 
+# Mô hình miễn phí dự phòng: mỗi mô hình có hạn mức ngày riêng. Đặt LLM_FALLBACK_MODELS=
+# (để trống) trong .env để tắt, ví dụ khi đánh giá cần giữ nguyên một mô hình.
+DEFAULT_FALLBACKS = "gemini-3.8-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite"
+_exhausted: set[str] = set()  # mô hình đã hết hạn mức trong lần chạy này
+
+
+class QuotaExhausted(RuntimeError):
+    pass
+
+
+def _retry_seconds(error: Exception) -> float | None:
+    match = re.search(r"retry(?:Delay)?[^0-9]{0,12}(\d+(?:\.\d+)?)s", str(error))
+    return float(match.group(1)) if match else None
+
+
+def _call_once(prompt: str, provider: str, model: str, system: str) -> str:
+    if provider == "gemini":
+        from google import genai
+        from google.genai import types
+        client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+        response = client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=types.GenerateContentConfig(system_instruction=system, temperature=0),
+        )
+        return (response.text or "").strip()
+    if provider == "openai":
+        from openai import OpenAI  # pip install openai
+        client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None,
+                        api_key=os.getenv("OPENAI_API_KEY", "ollama"))
+        response = client.chat.completions.create(
+            model=model,
+            temperature=0,
+            messages=[{"role": "system", "content": system},
+                      {"role": "user", "content": prompt}],
+        )
+        return (response.choices[0].message.content or "").strip()
+    raise ValueError(f"LLM_PROVIDER không hợp lệ: {provider}")
+
+
 def call_llm(prompt: str, provider: str | None = None, model: str | None = None,
              retries: int = 3, system: str = SYSTEM_PROMPT) -> str:
     provider = provider or os.getenv("LLM_PROVIDER", "gemini")
     model = model or os.getenv("LLM_MODEL") or DEFAULT_MODELS[provider]
+    fallbacks = os.getenv("LLM_FALLBACK_MODELS", DEFAULT_FALLBACKS if provider == "gemini" else "")
+    candidates = [model] + [m.strip() for m in fallbacks.split(",") if m.strip() and m.strip() != model]
 
-    for attempt in range(retries + 1):
-        try:
-            if provider == "gemini":
-                from google import genai
-                from google.genai import types
-                client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
-                response = client.models.generate_content(
-                    model=model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system, temperature=0),
-                )
-                return (response.text or "").strip()
-            if provider == "openai":
-                from openai import OpenAI  # pip install openai
-                client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None,
-                                api_key=os.getenv("OPENAI_API_KEY", "ollama"))
-                response = client.chat.completions.create(
-                    model=model,
-                    temperature=0,
-                    messages=[{"role": "system", "content": system},
-                              {"role": "user", "content": prompt}],
-                )
-                return (response.choices[0].message.content or "").strip()
-            raise ValueError(f"LLM_PROVIDER không hợp lệ: {provider}")
-        except Exception as error:
-            # gói miễn phí hay bị giới hạn tốc độ (429): chờ rồi thử lại
-            busy = any(code in str(error) for code in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE"))
-            if not busy or attempt == retries:
-                raise
-            wait = 2 ** attempt * 5
-            print(f"[chờ {wait}s] API đang bận hoặc hết hạn mức tạm thời")
-            time.sleep(wait)
+    problems = []
+    for candidate in candidates:
+        if candidate in _exhausted:
+            continue
+        for attempt in range(retries + 1):
+            try:
+                answer = _call_once(prompt, provider, candidate, system)
+                if candidate != model:
+                    print(f"[dùng mô hình dự phòng {candidate}]")
+                return answer
+            except Exception as error:
+                text = str(error)
+                wait = _retry_seconds(error)
+                if "NOT_FOUND" in text or "404" in text:
+                    problems.append(f"{candidate}: không tồn tại hoặc không có trong gói của bạn")
+                    _exhausted.add(candidate)
+                    break
+                if "PerDay" in text or (wait is not None and wait > 120):
+                    # hạn mức theo ngày: chờ vô ích, chuyển mô hình khác
+                    problems.append(f"{candidate}: hết hạn mức ngày")
+                    _exhausted.add(candidate)
+                    break
+                busy = any(code in text for code in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE"))
+                if not busy or attempt == retries:
+                    raise
+                wait = wait or 2 ** attempt * 5
+                print(f"[chờ {wait:.0f}s] {candidate} đang bận hoặc vượt giới hạn mỗi phút")
+                time.sleep(wait)
+
+    raise QuotaExhausted(
+        "Không còn mô hình nào gọi được: " + "; ".join(problems) +
+        ". Gói miễn phí giới hạn số lượt mỗi ngày cho mỗi mô hình; hãy thử lại vào ngày mai, "
+        "đổi LLM_MODEL trong .env, hoặc dùng Ollama trên máy.")
 
 
 def generate_answer(query: str, chunks: list[dict], **llm_options) -> dict:

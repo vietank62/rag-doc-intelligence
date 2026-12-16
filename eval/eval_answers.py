@@ -97,7 +97,12 @@ def main() -> None:
     parser.add_argument("--delay", type=float, default=6, help="số giây nghỉ giữa các câu (gói miễn phí)")
     parser.add_argument("--tag", default=os.getenv("LLM_MODEL", "default"),
                         help="tên cấu hình, mỗi tag lưu một file kết quả riêng")
+    parser.add_argument("--allow-fallback", action="store_true",
+                        help="cho phép đổi sang mô hình dự phòng (kết quả sẽ lẫn nhiều mô hình)")
     args = parser.parse_args()
+    if not args.allow_fallback:
+        # giữ một mô hình duy nhất để kết quả so sánh được
+        os.environ["LLM_FALLBACK_MODELS"] = ""
 
     RESULTS_DIR.mkdir(exist_ok=True)
     safe_tag = re.sub(r"[^\w.-]", "_", args.tag)
