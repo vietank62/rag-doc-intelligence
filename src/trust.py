@@ -5,8 +5,8 @@ Thay cho Cleanlab TLM. Kết hợp ba tín hiệu:
    - NLI đa ngôn ngữ (có tiếng Việt): khung tài liệu ngắn có "suy ra" được ý không;
    - độ phủ từ: ý dùng bao nhiêu từ có trong tài liệu (NLI kém với công thức, ký hiệu);
    - khớp con số: mọi con số trong ý phải có trong tài liệu (bắt lỗi sai số liệu).
-2. Độ liên quan khi tìm kiếm: điểm rerank cao nhất; thấp nghĩa là tài liệu có thể
-   không đề cập câu hỏi.
+2. Độ liên quan: câu trả lời có thực sự trả lời câu hỏi không (cross-encoder chấm cặp
+   câu hỏi - câu trả lời), và điểm rerank cao nhất của tài liệu tìm được.
 3. Độ phủ trích dẫn: tỷ lệ câu có ghi nguồn [n] hợp lệ.
 
 Trọng số ban đầu là giả định hợp lý; kiểm chứng bằng: python -m eval.eval_trust
@@ -15,17 +15,20 @@ Trọng số ban đầu là giả định hợp lý; kiểm chứng bằng: pyth
 import math
 import os
 import re
+import time
 from functools import lru_cache
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # cảnh báo vô hại trên Windows
 
 NLI_MODEL = "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7"
-WEIGHTS = {"support_mean": 0.55, "support_min": 0.25, "retrieval": 0.1, "citation": 0.1}
+WEIGHTS = {"support_mean": 0.5, "support_min": 0.2, "relevance": 0.15, "retrieval": 0.05, "citation": 0.1}
 SUPPORT_MIX = {"nli": 0.6, "lexical": 0.4}
 LEVELS = [(0.75, "cao"), (0.5, "trung bình"), (0.0, "thấp")]
 WINDOW = 400     # ký tự mỗi khung tiền đề: NLI chính xác và nhanh hơn với văn bản ngắn
-TOP_WINDOWS = 3  # mỗi ý chỉ chạy NLI với 3 khung trùng từ nhiều nhất
+TOP_WINDOWS = 2  # mỗi ý chạy NLI với 2 khung trùng từ nhiều nhất và 1 khung ghép cả hai
 BATCH_SIZE = 16
+QUANTIZE = os.getenv("TRUST_QUANTIZE", "1") == "1"  # int8 trên CPU: nhanh hơn, sai lệch nhỏ
+STATS = {"pairs": 0, "nli_seconds": 0.0}
 
 
 @lru_cache(maxsize=1)
@@ -33,8 +36,15 @@ def load_nli(model_name: str = NLI_MODEL):
     import torch
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(model_name)
-    torch.set_num_threads(os.cpu_count() or 1)
     model = AutoModelForSequenceClassification.from_pretrained(model_name).eval()
+    if QUANTIZE:
+        import warnings
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # API cũ nhưng vẫn chạy, chỉ báo sắp bỏ
+                model = torch.ao.quantization.quantize_dynamic(model, {torch.nn.Linear}, dtype=torch.qint8)
+        except Exception as error:
+            print(f"[trust] không lượng tử hoá được ({error}), dùng mô hình thường")
     labels = {name.lower(): index for index, name in model.config.id2label.items()}
     entail = next(i for name, i in labels.items() if name.startswith("entail"))
 
@@ -42,7 +52,9 @@ def load_nli(model_name: str = NLI_MODEL):
 
     def entailment(pairs: list[tuple[str, str]]) -> list[float]:
         """Xác suất tiền đề (đoạn tài liệu) suy ra giả thuyết (câu trả lời)."""
+        start_time = time.perf_counter()
         todo = sorted({pair for pair in pairs if pair not in cache}, key=lambda p: len(p[0]) + len(p[1]))
+        STATS["pairs"] += len(todo)
         for start in range(0, len(todo), BATCH_SIZE):  # gom cặp dài gần nhau để ít đệm
             batch = todo[start:start + BATCH_SIZE]
             inputs = tokenizer([p for p, _ in batch], [h for _, h in batch], truncation="only_first",
@@ -50,6 +62,7 @@ def load_nli(model_name: str = NLI_MODEL):
             with torch.inference_mode():
                 probs = model(**inputs).logits.softmax(dim=-1)[:, entail].tolist()
             cache.update(zip(batch, probs))
+        STATS["nli_seconds"] += time.perf_counter() - start_time
         return [cache[pair] for pair in pairs]
 
     return entailment
@@ -58,7 +71,7 @@ def load_nli(model_name: str = NLI_MODEL):
 def split_claims(answer: str) -> list[dict]:
     """Tách câu trả lời thành các ý cần kiểm tra, giữ số trích dẫn [n] của từng ý."""
     text = re.sub(r"[*_#>`]", "", answer)
-    pieces = re.split(r"(?<=[.!?])\s+|\n+", text)
+    pieces = re.split(r"(?<=[.!?;])\s+|\n+", text)
     claims = []
     for piece in pieces:
         citations = [int(n) for n in re.findall(r"\[(\d+)\]", piece)]
@@ -96,6 +109,8 @@ def support_scores(claims: list[dict], contexts: list[dict], entailment) -> list
         sources = cited or contexts
         windows = [w for chunk in sources for w in split_long(chunk["text"], WINDOW)]
         best = sorted(windows, key=lambda w: overlap(claim["text"], w), reverse=True)[:TOP_WINDOWS]
+        if len(best) > 1:
+            best.append(" ".join(best))  # ý gộp thông tin từ hai chỗ
         for window in best:
             pairs.append((window, claim["text"]))
             owners.append(index)
@@ -121,6 +136,12 @@ def sigmoid(x: float) -> float:
     return 1 / (1 + math.exp(-x))
 
 
+def answer_relevance(query: str, answer: str) -> float:
+    """Câu trả lời có nhắm vào câu hỏi không, chấm bằng cross-encoder của bước rerank."""
+    from .retrieve import DEFAULT_RERANKER, load_reranker
+    return sigmoid(float(load_reranker(DEFAULT_RERANKER).predict([(query, answer)])[0]))
+
+
 def trust_score(query: str, answer: str, chunks: list[dict], entailment=None,
                 use_citation: bool = True) -> dict:
     """Trả về {'score' 0..1 hoặc None, 'level', 'components', 'claims'}.
@@ -144,6 +165,7 @@ def trust_score(query: str, answer: str, chunks: list[dict], entailment=None,
     components = {
         "support_mean": sum(scores) / len(scores),
         "support_min": min(scores),
+        "relevance": answer_relevance(query, " ".join(c["text"] for c in claims)),
         # không có rerank thì không phạt
         "retrieval": sigmoid(max(rerank)) if rerank else 1.0,
         "citation": sum(1 for c in claims if any(1 <= n <= len(chunks) for n in c["citations"])) / len(claims),

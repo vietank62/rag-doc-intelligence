@@ -18,7 +18,7 @@ import re
 import time
 
 from src.retrieve import retrieve
-from src.trust import trust_score
+from src.trust import STATS, trust_score
 
 from .common import RESULTS_DIR, load_questions, markdown_table
 
@@ -116,7 +116,10 @@ def main() -> None:
             level_rows.append([group, len(values), f"{sum(values) / len(values):.3f}", f"{low:.1%}"])
     level_table = markdown_table(["Nhóm", "Số câu", "Trust trung bình", "Bị gắn cờ (trust < 0.5)"], level_rows)
 
-    report = f"# Kiểm chứng trust score\n\n{table}\n\n{level_table}\n"
+    per_sample = (time.perf_counter() - start) / len(samples)
+    speed = (f"Thời gian: {per_sample:.1f}s/mẫu; NLI chạy {STATS['pairs']} cặp trong "
+             f"{STATS['nli_seconds']:.0f}s ({STATS['nli_seconds'] / max(1, STATS['pairs']):.2f}s/cặp)")
+    report = f"# Kiểm chứng trust score\n\n{table}\n\n{level_table}\n\n{speed}\n"
     RESULTS_DIR.mkdir(exist_ok=True)
     (RESULTS_DIR / "trust.md").write_text(report, encoding="utf-8")
     with (RESULTS_DIR / "trust_details.jsonl").open("w", encoding="utf-8") as handle:
