@@ -118,7 +118,8 @@ def main() -> None:
 
     per_sample = (time.perf_counter() - start) / len(samples)
     speed = (f"Thời gian: {per_sample:.1f}s/mẫu; NLI chạy {STATS['pairs']} cặp trong "
-             f"{STATS['nli_seconds']:.0f}s ({STATS['nli_seconds'] / max(1, STATS['pairs']):.2f}s/cặp)")
+             f"{STATS['nli_seconds']:.0f}s ({STATS['nli_seconds'] / max(1, STATS['pairs']):.2f}s/cặp, "
+             f"kiểu số {STATS.get('dtype', '?')})")
     report = f"# Kiểm chứng trust score\n\n{table}\n\n{level_table}\n\n{speed}\n"
     RESULTS_DIR.mkdir(exist_ok=True)
     (RESULTS_DIR / "trust.md").write_text(report, encoding="utf-8")

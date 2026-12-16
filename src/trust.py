@@ -27,7 +27,7 @@ LEVELS = [(0.75, "cao"), (0.5, "trung bình"), (0.0, "thấp")]
 WINDOW = 400     # ký tự mỗi khung tiền đề: NLI chính xác và nhanh hơn với văn bản ngắn
 TOP_WINDOWS = 2  # mỗi ý chạy NLI với 2 khung trùng từ nhiều nhất và 1 khung ghép cả hai
 BATCH_SIZE = 16
-QUANTIZE = os.getenv("TRUST_QUANTIZE", "1") == "1"  # int8 trên CPU: nhanh hơn, sai lệch nhỏ
+QUANTIZE = os.getenv("TRUST_QUANTIZE", "0") == "1"  # int8 trên CPU (thử nghiệm, mặc định tắt)
 STATS = {"pairs": 0, "nli_seconds": 0.0}
 
 
@@ -36,22 +36,26 @@ def load_nli(model_name: str = NLI_MODEL):
     import torch
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModelForSequenceClassification.from_pretrained(model_name).eval()
+    # Ép float32: file mô hình lưu 16-bit, mà CPU tính 16-bit rất chậm (và int8 cần đầu vào float32)
+    base = AutoModelForSequenceClassification.from_pretrained(model_name, dtype=torch.float32).eval()
+    model = base
     if QUANTIZE:
         import warnings
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")  # API cũ nhưng vẫn chạy, chỉ báo sắp bỏ
-                model = torch.ao.quantization.quantize_dynamic(model, {torch.nn.Linear}, dtype=torch.qint8)
+                model = torch.ao.quantization.quantize_dynamic(base, {torch.nn.Linear}, dtype=torch.qint8)
         except Exception as error:
             print(f"[trust] không lượng tử hoá được ({error}), dùng mô hình thường")
     labels = {name.lower(): index for index, name in model.config.id2label.items()}
     entail = next(i for name, i in labels.items() if name.startswith("entail"))
 
     cache: dict[tuple[str, str], float] = {}
+    STATS["dtype"] = str(next(base.parameters()).dtype)
 
     def entailment(pairs: list[tuple[str, str]]) -> list[float]:
         """Xác suất tiền đề (đoạn tài liệu) suy ra giả thuyết (câu trả lời)."""
+        nonlocal model
         start_time = time.perf_counter()
         todo = sorted({pair for pair in pairs if pair not in cache}, key=lambda p: len(p[0]) + len(p[1]))
         STATS["pairs"] += len(todo)
@@ -60,7 +64,15 @@ def load_nli(model_name: str = NLI_MODEL):
             inputs = tokenizer([p for p, _ in batch], [h for _, h in batch], truncation="only_first",
                                max_length=256, padding=True, return_tensors="pt")
             with torch.inference_mode():
-                probs = model(**inputs).logits.softmax(dim=-1)[:, entail].tolist()
+                try:
+                    logits = model(**inputs).logits
+                except RuntimeError as error:
+                    if model is base:
+                        raise
+                    print(f"[trust] mô hình int8 lỗi ({error}), chuyển về float32")
+                    model = base
+                    logits = model(**inputs).logits
+            probs = logits.float().softmax(dim=-1)[:, entail].tolist()
             cache.update(zip(batch, probs))
         STATS["nli_seconds"] += time.perf_counter() - start_time
         return [cache[pair] for pair in pairs]
