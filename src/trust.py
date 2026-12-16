@@ -1,8 +1,10 @@
 """Trust score: ước lượng mức đáng tin của câu trả lời, chạy trên máy, không gọi API.
 
 Thay cho Cleanlab TLM. Kết hợp ba tín hiệu:
-1. Hỗ trợ (groundedness): mỗi câu trong câu trả lời có được tài liệu "suy ra" không,
-   dùng mô hình NLI đa ngôn ngữ (có tiếng Việt). Đây là tín hiệu chính chống bịa.
+1. Hỗ trợ (groundedness) của từng ý trong câu trả lời, gồm:
+   - NLI đa ngôn ngữ (có tiếng Việt): khung tài liệu ngắn có "suy ra" được ý không;
+   - độ phủ từ: ý dùng bao nhiêu từ có trong tài liệu (NLI kém với công thức, ký hiệu);
+   - khớp con số: mọi con số trong ý phải có trong tài liệu (bắt lỗi sai số liệu).
 2. Độ liên quan khi tìm kiếm: điểm rerank cao nhất; thấp nghĩa là tài liệu có thể
    không đề cập câu hỏi.
 3. Độ phủ trích dẫn: tỷ lệ câu có ghi nguồn [n] hợp lệ.
@@ -18,10 +20,12 @@ from functools import lru_cache
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # cảnh báo vô hại trên Windows
 
 NLI_MODEL = "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7"
-WEIGHTS = {"support_mean": 0.5, "support_min": 0.2, "retrieval": 0.15, "citation": 0.15}
+WEIGHTS = {"support_mean": 0.55, "support_min": 0.25, "retrieval": 0.1, "citation": 0.1}
+SUPPORT_MIX = {"nli": 0.6, "lexical": 0.4}
 LEVELS = [(0.75, "cao"), (0.5, "trung bình"), (0.0, "thấp")]
-TOP_PREMISES = 2   # mỗi ý chỉ so với 2 đoạn trùng từ nhiều nhất, thay vì mọi đoạn
-BATCH_SIZE = 8
+WINDOW = 400     # ký tự mỗi khung tiền đề: NLI chính xác và nhanh hơn với văn bản ngắn
+TOP_WINDOWS = 3  # mỗi ý chỉ chạy NLI với 3 khung trùng từ nhiều nhất
+BATCH_SIZE = 16
 
 
 @lru_cache(maxsize=1)
@@ -29,6 +33,7 @@ def load_nli(model_name: str = NLI_MODEL):
     import torch
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(model_name)
+    torch.set_num_threads(os.cpu_count() or 1)
     model = AutoModelForSequenceClassification.from_pretrained(model_name).eval()
     labels = {name.lower(): index for index, name in model.config.id2label.items()}
     entail = next(i for name, i in labels.items() if name.startswith("entail"))
@@ -41,7 +46,7 @@ def load_nli(model_name: str = NLI_MODEL):
         for start in range(0, len(todo), BATCH_SIZE):  # gom cặp dài gần nhau để ít đệm
             batch = todo[start:start + BATCH_SIZE]
             inputs = tokenizer([p for p, _ in batch], [h for _, h in batch], truncation="only_first",
-                               max_length=512, padding=True, return_tensors="pt")
+                               max_length=256, padding=True, return_tensors="pt")
             with torch.inference_mode():
                 probs = model(**inputs).logits.softmax(dim=-1)[:, entail].tolist()
             cache.update(zip(batch, probs))
@@ -65,27 +70,50 @@ def split_claims(answer: str) -> list[dict]:
     return claims
 
 
+def words(text: str) -> set[str]:
+    return set(re.findall(r"\w+", text.lower()))
+
+
+def numbers(text: str) -> set[str]:
+    return {re.sub(r"[.,]", "", n) for n in re.findall(r"\d+(?:[.,]\d+)*", text)}
+
+
 def overlap(claim: str, text: str) -> float:
-    """Tỷ lệ từ của ý xuất hiện trong đoạn: lọc nhanh trước khi chạy NLI."""
-    words = set(re.findall(r"\w+", claim.lower()))
-    return len(words & set(re.findall(r"\w+", text.lower()))) / max(1, len(words))
+    """Tỷ lệ từ của ý xuất hiện trong văn bản."""
+    claim_words = words(claim)
+    return len(claim_words & words(text)) / max(1, len(claim_words))
 
 
 def support_scores(claims: list[dict], contexts: list[dict], entailment) -> list[float]:
-    """Điểm hỗ trợ của mỗi ý = xác suất suy ra cao nhất trên các đoạn nó trích dẫn
-    (nếu không trích dẫn hợp lệ thì xét các đoạn đã tìm được). Mỗi ý chỉ chạy NLI
-    với TOP_PREMISES đoạn trùng từ nhiều nhất, nên nhanh hơn nhiều trên CPU."""
-    pairs, owners = [], []
+    """Điểm hỗ trợ của mỗi ý, xét các đoạn nó trích dẫn (không có trích dẫn hợp lệ thì
+    xét mọi đoạn đã tìm được):
+        (0.6 * NLI cao nhất trên các khung ngắn + 0.4 * độ phủ từ) * khớp con số."""
+    from .chunk import split_long
+
+    pairs, owners, parts = [], [], []
     for index, claim in enumerate(claims):
         cited = [contexts[n - 1] for n in claim["citations"] if 1 <= n <= len(contexts)]
-        candidates = sorted(cited or contexts, key=lambda c: overlap(claim["text"], c["text"]),
-                            reverse=True)[:TOP_PREMISES]
-        for chunk in candidates:
-            pairs.append((chunk["text"], claim["text"]))
+        sources = cited or contexts
+        windows = [w for chunk in sources for w in split_long(chunk["text"], WINDOW)]
+        best = sorted(windows, key=lambda w: overlap(claim["text"], w), reverse=True)[:TOP_WINDOWS]
+        for window in best:
+            pairs.append((window, claim["text"]))
             owners.append(index)
-    scores = [0.0] * len(claims)
+
+        source_text = " ".join(chunk["text"] for chunk in sources)
+        lexical = overlap(claim["text"], source_text)
+        numbers_ok = numbers(claim["text"]) <= numbers(source_text)
+        parts.append({"lexical": lexical, "numbers_ok": numbers_ok, "nli": 0.0})
+
     for owner, score in zip(owners, entailment(pairs) if pairs else []):
-        scores[owner] = max(scores[owner], score)
+        parts[owner]["nli"] = max(parts[owner]["nli"], score)
+
+    scores = []
+    for claim, part in zip(claims, parts):
+        score = SUPPORT_MIX["nli"] * part["nli"] + SUPPORT_MIX["lexical"] * part["lexical"]
+        scores.append(score if part["numbers_ok"] else 0.0)
+        claim.update({"nli": round(part["nli"], 3), "lexical": round(part["lexical"], 3),
+                      "numbers_ok": part["numbers_ok"]})
     return scores
 
 
