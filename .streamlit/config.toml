@@ -1,0 +1,5 @@
+[server]
+maxUploadSize = 25  # MB; bản demo còn giới hạn chặt hơn trong app.py
+
+[browser]
+gatherUsageStats = false

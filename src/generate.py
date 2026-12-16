@@ -136,15 +136,19 @@ def generate_answer(query: str, chunks: list[dict], **llm_options) -> dict:
 
 
 def ask(question: str, k: int = 5, with_trust: bool = False, sources: set[str] | None = None,
-        **llm_options) -> dict:
+        persist_dir: str | None = None, rerank: bool = True, **llm_options) -> dict:
     """Toàn bộ pipeline: tìm kiếm, sinh câu trả lời, (tuỳ chọn) chấm độ tin cậy.
-    sources: chỉ hỏi trong các file này (None = mọi tài liệu)."""
+
+    sources: chỉ hỏi trong các file này (None = mọi tài liệu).
+    persist_dir: thư mục chỉ mục (mặc định chroma_db).
+    rerank=False: bỏ cross-encoder (nhẹ RAM hơn, dùng cho bản demo)."""
+    from .index import PERSIST_DIR
     from .retrieve import retrieve
-    chunks = retrieve(question, k, sources=sources)
+    chunks = retrieve(question, k, persist_dir=persist_dir or PERSIST_DIR, sources=sources, rerank=rerank)
     result = {**generate_answer(question, chunks, **llm_options), "contexts": chunks}
     if with_trust:
         from .trust import trust_score
-        result["trust"] = trust_score(question, result["answer"], chunks)
+        result["trust"] = trust_score(question, result["answer"], chunks, use_relevance=rerank)
     return result
 
 

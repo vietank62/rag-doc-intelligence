@@ -166,11 +166,12 @@ def answer_relevance(query: str, answer: str) -> float:
 
 
 def trust_score(query: str, answer: str, chunks: list[dict], entailment=None,
-                use_citation: bool = True) -> dict:
+                use_citation: bool = True, use_relevance: bool = True) -> dict:
     """Trả về {'score' 0..1 hoặc None, 'level', 'components', 'claims'}.
 
     score = None khi hệ thống từ chối trả lời (không có gì để kiểm tra).
     use_citation=False bỏ thành phần trích dẫn (cho văn bản vốn không có [n]).
+    use_relevance=False không nạp cross-encoder (bản demo nhẹ RAM).
     """
     from .generate import NOT_FOUND
     if not chunks or NOT_FOUND.rstrip(".") in answer:
@@ -188,13 +189,13 @@ def trust_score(query: str, answer: str, chunks: list[dict], entailment=None,
     components = {
         "support_mean": sum(scores) / len(scores),
         "support_min": min(scores),
-        "relevance": answer_relevance(query, " ".join(c["text"] for c in claims)),
-        # không có rerank thì không phạt
-        "retrieval": sigmoid(max(rerank)) if rerank else 1.0,
+        "relevance": answer_relevance(query, " ".join(c["text"] for c in claims)) if use_relevance else None,
+        "retrieval": sigmoid(max(rerank)) if rerank else None,  # không rerank thì bỏ thành phần này
         "citation": sum(1 for c in claims if any(1 <= n <= len(chunks) for n in c["citations"])) / len(claims),
     }
     if not use_citation:
         components.pop("citation")
+    components = {name: value for name, value in components.items() if value is not None}
     weights = {name: WEIGHTS[name] for name in components}
     score = sum(weights[name] * value for name, value in components.items()) / sum(weights.values())
     level = next(name for threshold, name in LEVELS if score >= threshold)

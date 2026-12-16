@@ -1,12 +1,13 @@
-fastapi
-uvicorn
+# PyTorch bản CPU: nhẹ hơn nhiều so với bản có CUDA (đủ cho máy cá nhân và Streamlit Cloud)
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
 streamlit
 chromadb
 sentence-transformers
+transformers
+sentencepiece
 pymupdf
-rank-bm25
-ragas
 pymupdf4llm
+rank-bm25
 google-genai
 python-dotenv
-sentencepiece

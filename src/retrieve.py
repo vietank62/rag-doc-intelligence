@@ -106,9 +106,9 @@ def get_retriever(persist_dir: str = PERSIST_DIR, model_name: str = DEFAULT_MODE
     return Retriever(persist_dir, model_name)
 
 
-def retrieve(query: str, k: int = 5, **options) -> list[dict]:
-    """Trả về k đoạn liên quan nhất (dùng Retriever mặc định)."""
-    return get_retriever().retrieve(query, k, **options)
+def retrieve(query: str, k: int = 5, persist_dir: str = PERSIST_DIR, **options) -> list[dict]:
+    """Trả về k đoạn liên quan nhất trong chỉ mục ở persist_dir."""
+    return get_retriever(persist_dir).retrieve(query, k, **options)
 
 
 def main() -> None:
