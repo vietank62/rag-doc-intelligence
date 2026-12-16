@@ -42,7 +42,7 @@ def build_prompt(question: str, chunks: list[dict]) -> str:
 
 
 def call_llm(prompt: str, provider: str | None = None, model: str | None = None,
-             retries: int = 3) -> str:
+             retries: int = 3, system: str = SYSTEM_PROMPT) -> str:
     provider = provider or os.getenv("LLM_PROVIDER", "gemini")
     model = model or os.getenv("LLM_MODEL") or DEFAULT_MODELS[provider]
 
@@ -56,7 +56,7 @@ def call_llm(prompt: str, provider: str | None = None, model: str | None = None,
                     model=model,
                     contents=prompt,
                     config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT, temperature=0),
+                        system_instruction=system, temperature=0),
                 )
                 return (response.text or "").strip()
             if provider == "openai":
@@ -66,7 +66,7 @@ def call_llm(prompt: str, provider: str | None = None, model: str | None = None,
                 response = client.chat.completions.create(
                     model=model,
                     temperature=0,
-                    messages=[{"role": "system", "content": SYSTEM_PROMPT},
+                    messages=[{"role": "system", "content": system},
                               {"role": "user", "content": prompt}],
                 )
                 return (response.choices[0].message.content or "").strip()
