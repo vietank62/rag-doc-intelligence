@@ -7,3 +7,5 @@ pymupdf
 rank-bm25
 ragas
 pymupdf4llm
+google-genai
+python-dotenv
