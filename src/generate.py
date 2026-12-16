@@ -93,11 +93,15 @@ def generate_answer(query: str, chunks: list[dict], **llm_options) -> dict:
     return {"answer": answer, "citations": citations, "found": found}
 
 
-def ask(question: str, k: int = 5, **llm_options) -> dict:
-    """Toàn bộ pipeline: tìm kiếm rồi sinh câu trả lời."""
+def ask(question: str, k: int = 5, with_trust: bool = False, **llm_options) -> dict:
+    """Toàn bộ pipeline: tìm kiếm, sinh câu trả lời, (tuỳ chọn) chấm độ tin cậy."""
     from .retrieve import retrieve
     chunks = retrieve(question, k)
-    return {**generate_answer(question, chunks, **llm_options), "contexts": chunks}
+    result = {**generate_answer(question, chunks, **llm_options), "contexts": chunks}
+    if with_trust:
+        from .trust import trust_score
+        result["trust"] = trust_score(question, result["answer"], chunks)
+    return result
 
 
 def main() -> None:
@@ -106,12 +110,22 @@ def main() -> None:
     parser.add_argument("-k", type=int, default=5)
     parser.add_argument("--provider")
     parser.add_argument("--model")
+    parser.add_argument("--trust", action="store_true", help="chấm độ tin cậy (mô hình NLI chạy trên máy)")
     args = parser.parse_args()
 
-    result = ask(args.question, args.k, provider=args.provider, model=args.model)
+    result = ask(args.question, args.k, with_trust=args.trust, provider=args.provider, model=args.model)
     print(result["answer"], "\n\nNguồn:")
     for c in result["citations"]:
         print(f"  [{c['number']}] {c['source']}, {pages_of(c)}: {c['heading']}")
+    if "trust" in result:
+        trust = result["trust"]
+        if trust["score"] is None:
+            print("\nĐộ tin cậy: không áp dụng (hệ thống từ chối trả lời)")
+        else:
+            print(f"\nĐộ tin cậy: {trust['score']:.2f} ({trust['level']}) {trust['components']}")
+            for claim in trust["claims"]:
+                if claim["support"] < 0.5:
+                    print(f"  [cần kiểm tra, hỗ trợ {claim['support']:.2f}] {claim['text']}")
 
 
 if __name__ == "__main__":

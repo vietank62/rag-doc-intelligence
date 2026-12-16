@@ -9,3 +9,4 @@ ragas
 pymupdf4llm
 google-genai
 python-dotenv
+sentencepiece
