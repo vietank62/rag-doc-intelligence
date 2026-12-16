@@ -21,9 +21,10 @@ from functools import lru_cache
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # cảnh báo vô hại trên Windows
 
 NLI_MODEL = "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7"
-WEIGHTS = {"support_mean": 0.5, "support_min": 0.2, "relevance": 0.15, "retrieval": 0.05, "citation": 0.1}
+# Trọng số chọn bằng eval/tune_trust.py (kiểm tra chéo 50 lần chia đôi bộ câu hỏi)
+WEIGHTS = {"support_mean": 0.5, "support_min": 0.2, "relevance": 0.05, "retrieval": 0.05, "citation": 0.1}
 # hỗ trợ = (nli * NLI suy ra + lexical * độ phủ từ) * (1 - contradiction * NLI mâu thuẫn) * khớp số
-SUPPORT_MIX = {"nli": 0.6, "lexical": 0.4, "contradiction": 0.5}
+SUPPORT_MIX = {"nli": 0.4, "lexical": 0.6, "contradiction": 0.5}
 LEVELS = [(0.75, "cao"), (0.5, "trung bình"), (0.0, "thấp")]
 WINDOW = 400     # ký tự mỗi khung tiền đề: NLI chính xác và nhanh hơn với văn bản ngắn
 TOP_WINDOWS = 2  # mỗi ý chạy NLI với 2 khung trùng từ nhiều nhất và 1 khung ghép cả hai
