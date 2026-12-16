@@ -22,7 +22,8 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # cảnh báo vô
 
 NLI_MODEL = "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7"
 WEIGHTS = {"support_mean": 0.5, "support_min": 0.2, "relevance": 0.15, "retrieval": 0.05, "citation": 0.1}
-SUPPORT_MIX = {"nli": 0.6, "lexical": 0.4}
+# hỗ trợ = (nli * NLI suy ra + lexical * độ phủ từ) * (1 - contradiction * NLI mâu thuẫn) * khớp số
+SUPPORT_MIX = {"nli": 0.6, "lexical": 0.4, "contradiction": 0.5}
 LEVELS = [(0.75, "cao"), (0.5, "trung bình"), (0.0, "thấp")]
 WINDOW = 400     # ký tự mỗi khung tiền đề: NLI chính xác và nhanh hơn với văn bản ngắn
 TOP_WINDOWS = 2  # mỗi ý chạy NLI với 2 khung trùng từ nhiều nhất và 1 khung ghép cả hai
@@ -49,12 +50,13 @@ def load_nli(model_name: str = NLI_MODEL):
             print(f"[trust] không lượng tử hoá được ({error}), dùng mô hình thường")
     labels = {name.lower(): index for index, name in model.config.id2label.items()}
     entail = next(i for name, i in labels.items() if name.startswith("entail"))
+    contra = next(i for name, i in labels.items() if name.startswith("contra"))
 
-    cache: dict[tuple[str, str], float] = {}
+    cache: dict[tuple[str, str], tuple[float, float]] = {}
     STATS["dtype"] = str(next(base.parameters()).dtype)
 
-    def entailment(pairs: list[tuple[str, str]]) -> list[float]:
-        """Xác suất tiền đề (đoạn tài liệu) suy ra giả thuyết (câu trả lời)."""
+    def entailment(pairs: list[tuple[str, str]]) -> list[tuple[float, float]]:
+        """(xác suất suy ra, xác suất mâu thuẫn) của tiền đề (đoạn tài liệu) với giả thuyết."""
         nonlocal model
         start_time = time.perf_counter()
         todo = sorted({pair for pair in pairs if pair not in cache}, key=lambda p: len(p[0]) + len(p[1]))
@@ -72,8 +74,8 @@ def load_nli(model_name: str = NLI_MODEL):
                     print(f"[trust] mô hình int8 lỗi ({error}), chuyển về float32")
                     model = base
                     logits = model(**inputs).logits
-            probs = logits.float().softmax(dim=-1)[:, entail].tolist()
-            cache.update(zip(batch, probs))
+            probs = logits.float().softmax(dim=-1)
+            cache.update(zip(batch, zip(probs[:, entail].tolist(), probs[:, contra].tolist())))
         STATS["nli_seconds"] += time.perf_counter() - start_time
         return [cache[pair] for pair in pairs]
 
@@ -109,13 +111,23 @@ def overlap(claim: str, text: str) -> float:
     return len(claim_words & words(text)) / max(1, len(claim_words))
 
 
+def combine_support(part: dict, mix: dict = SUPPORT_MIX) -> float:
+    """Gộp các tín hiệu của một ý thành điểm hỗ trợ 0..1 (tách riêng để dễ tinh chỉnh)."""
+    if not part["numbers_ok"]:
+        return 0.0
+    windows = part["windows"] or [(0.0, 0.0)]
+    best_entail = max(e for e, _ in windows)
+    worst_contra = max(c for _, c in windows)
+    score = mix["nli"] * best_entail + mix["lexical"] * part["lexical"]
+    return score * (1 - mix["contradiction"] * worst_contra)
+
+
 def support_scores(claims: list[dict], contexts: list[dict], entailment) -> list[float]:
     """Điểm hỗ trợ của mỗi ý, xét các đoạn nó trích dẫn (không có trích dẫn hợp lệ thì
-    xét mọi đoạn đã tìm được):
-        (0.6 * NLI cao nhất trên các khung ngắn + 0.4 * độ phủ từ) * khớp con số."""
+    xét mọi đoạn đã tìm được). NLI chỉ chạy trên vài khung ngắn trùng từ nhiều nhất."""
     from .chunk import split_long
 
-    pairs, owners, parts = [], [], []
+    pairs, owners = [], []
     for index, claim in enumerate(claims):
         cited = [contexts[n - 1] for n in claim["citations"] if 1 <= n <= len(contexts)]
         sources = cited or contexts
@@ -126,21 +138,19 @@ def support_scores(claims: list[dict], contexts: list[dict], entailment) -> list
         for window in best:
             pairs.append((window, claim["text"]))
             owners.append(index)
-
         source_text = " ".join(chunk["text"] for chunk in sources)
-        lexical = overlap(claim["text"], source_text)
-        numbers_ok = numbers(claim["text"]) <= numbers(source_text)
-        parts.append({"lexical": lexical, "numbers_ok": numbers_ok, "nli": 0.0})
+        claim.update({"lexical": round(overlap(claim["text"], source_text), 3),
+                      "numbers_ok": numbers(claim["text"]) <= numbers(source_text),
+                      "windows": []})
 
-    for owner, score in zip(owners, entailment(pairs) if pairs else []):
-        parts[owner]["nli"] = max(parts[owner]["nli"], score)
+    for owner, (entail, contra) in zip(owners, entailment(pairs) if pairs else []):
+        claims[owner]["windows"].append([round(entail, 4), round(contra, 4)])
 
     scores = []
-    for claim, part in zip(claims, parts):
-        score = SUPPORT_MIX["nli"] * part["nli"] + SUPPORT_MIX["lexical"] * part["lexical"]
-        scores.append(score if part["numbers_ok"] else 0.0)
-        claim.update({"nli": round(part["nli"], 3), "lexical": round(part["lexical"], 3),
-                      "numbers_ok": part["numbers_ok"]})
+    for claim in claims:
+        claim["nli"] = max((e for e, _ in claim["windows"]), default=0.0)
+        claim["contradiction"] = max((c for _, c in claim["windows"]), default=0.0)
+        scores.append(combine_support(claim))
     return scores
 
 

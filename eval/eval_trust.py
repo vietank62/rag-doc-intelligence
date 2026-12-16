@@ -3,7 +3,8 @@
 Không tốn lượt gọi API. Dữ liệu thử:
 - Câu đúng: đáp án tham chiếu trong questions.jsonl (bám tài liệu).
 - Câu lạc đề: đáp án của một câu hỏi khác, ghép với tài liệu của câu hỏi này.
-- Câu sai chi tiết: đáp án tham chiếu bị đổi số hoặc đảo nghĩa (tăng <-> giảm, ...).
+- Câu sai chi tiết: viết tay trong questions.jsonl (wrong_answer), mỗi câu đổi đúng một ý
+  kiến thức: đảo chiều tác động, sai dấu công thức, sai con số, nhầm khái niệm.
 - Câu trả lời thật của hệ thống (nếu đã chạy eval_answers), nhãn theo điểm giám khảo.
 
 Chỉ số chính là AUROC: xác suất một câu đúng được chấm điểm cao hơn một câu sai
@@ -21,21 +22,6 @@ from src.retrieve import retrieve
 from src.trust import STATS, trust_score
 
 from .common import RESULTS_DIR, load_questions, markdown_table
-
-SWAPS = [("tăng", "giảm"), ("cao", "thấp"), ("trực tiếp", "gián tiếp"), ("phải", "trái"),
-         ("(+)", "(−)"), ("thuận", "nghịch"), ("lớn", "nhỏ"), ("dư cung", "dư cầu"), ("mua", "bán")]
-
-
-def perturb(text: str) -> str:
-    """Đổi chi tiết: số đầu tiên nhân lên, và đảo cặp từ trái nghĩa đầu tiên tìm thấy."""
-    changed = re.sub(r"\d+(?:[.,]\d+)*", lambda m: str(int(re.sub(r"\D", "", m.group())) * 3 + 7), text, count=1)
-    for a, b in SWAPS:
-        if a in changed:
-            return changed.replace(a, b, 1)
-        if b in changed:
-            return changed.replace(b, a, 1)
-    return changed
-
 
 def auroc(positives: list[float], negatives: list[float]) -> float | None:
     if not positives or not negatives:
@@ -67,9 +53,8 @@ def main() -> None:
         other = questions[(i + len(questions) // 2) % len(questions)]
         samples.append(("Đáp án đúng", True, q["id"], q["answer"]))
         samples.append(("Lạc đề", False, q["id"], other["answer"]))
-        wrong = perturb(q["answer"])
-        if wrong != q["answer"]:
-            samples.append(("Sai chi tiết", False, q["id"], wrong))
+        if q.get("wrong_answer"):
+            samples.append(("Sai chi tiết", False, q["id"], q["wrong_answer"]))
     ids = {q["id"] for q in questions}
     for record in load_system_answers():
         if record["id"] in ids:
