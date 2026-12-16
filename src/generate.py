@@ -135,10 +135,12 @@ def generate_answer(query: str, chunks: list[dict], **llm_options) -> dict:
     return {"answer": answer, "citations": citations, "found": found}
 
 
-def ask(question: str, k: int = 5, with_trust: bool = False, **llm_options) -> dict:
-    """Toàn bộ pipeline: tìm kiếm, sinh câu trả lời, (tuỳ chọn) chấm độ tin cậy."""
+def ask(question: str, k: int = 5, with_trust: bool = False, sources: set[str] | None = None,
+        **llm_options) -> dict:
+    """Toàn bộ pipeline: tìm kiếm, sinh câu trả lời, (tuỳ chọn) chấm độ tin cậy.
+    sources: chỉ hỏi trong các file này (None = mọi tài liệu)."""
     from .retrieve import retrieve
-    chunks = retrieve(question, k)
+    chunks = retrieve(question, k, sources=sources)
     result = {**generate_answer(question, chunks, **llm_options), "contexts": chunks}
     if with_trust:
         from .trust import trust_score

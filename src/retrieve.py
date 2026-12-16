@@ -40,16 +40,24 @@ class Retriever:
         self.ids = list(self.chunks)
         self.bm25 = BM25Okapi([tokenize(self.chunks[i]["embed_text"]) for i in self.ids])
 
-    def vector_search(self, query: str, n: int) -> list[str]:
+    def allowed(self, sources: set[str] | None) -> list[int]:
+        return [i for i, chunk_id in enumerate(self.ids)
+                if not sources or self.chunks[chunk_id]["source"] in sources]
+
+    def vector_search(self, query: str, n: int, sources: set[str] | None = None) -> list[str]:
+        count = len(self.allowed(sources))
+        if not count:
+            return []
         result = self.collection.query(
             query_embeddings=embed([query], self.model_name, is_query=True),
-            n_results=min(n, len(self.ids)),
+            n_results=min(n, count),
+            where={"source": {"$in": sorted(sources)}} if sources else None,
         )
         return result["ids"][0]
 
-    def keyword_search(self, query: str, n: int) -> list[str]:
+    def keyword_search(self, query: str, n: int, sources: set[str] | None = None) -> list[str]:
         scores = self.bm25.get_scores(tokenize(query))
-        ranked = sorted(range(len(self.ids)), key=lambda i: scores[i], reverse=True)
+        ranked = sorted(self.allowed(sources), key=lambda i: scores[i], reverse=True)
         return [self.ids[i] for i in ranked[:n] if scores[i] > 0]
 
     @staticmethod
@@ -69,14 +77,16 @@ class Retriever:
             candidate["rerank_score"] = float(score)
         return sorted(candidates, key=lambda c: c["rerank_score"], reverse=True)
 
-    def retrieve(self, query: str, k: int = 5, mode: str = "hybrid",
-                 rerank: bool = True, candidates: int = 30) -> list[dict]:
-        """mode: 'vector', 'bm25' hoặc 'hybrid'. Trả về k đoạn, kèm điểm."""
+    def retrieve(self, query: str, k: int = 5, mode: str = "hybrid", rerank: bool = True,
+                 candidates: int = 30, sources: set[str] | None = None) -> list[dict]:
+        """mode: 'vector', 'bm25' hoặc 'hybrid'; sources: chỉ tìm trong các file này.
+        Trả về k đoạn, kèm điểm."""
+        sources = set(sources) if sources else None
         rankings = []
         if mode in ("vector", "hybrid"):
-            rankings.append(self.vector_search(query, candidates))
+            rankings.append(self.vector_search(query, candidates, sources))
         if mode in ("bm25", "hybrid"):
-            rankings.append(self.keyword_search(query, candidates))
+            rankings.append(self.keyword_search(query, candidates, sources))
 
         fused = self.fuse(*rankings)[:candidates]
         results = [{**self.chunks[i], "score": score} for i, score in fused]
