@@ -11,13 +11,17 @@ Trọng số ban đầu là giả định hợp lý; kiểm chứng bằng: pyth
 """
 
 import math
+import os
 import re
 from functools import lru_cache
+
+os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # cảnh báo vô hại trên Windows
 
 NLI_MODEL = "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7"
 WEIGHTS = {"support_mean": 0.5, "support_min": 0.2, "retrieval": 0.15, "citation": 0.15}
 LEVELS = [(0.75, "cao"), (0.5, "trung bình"), (0.0, "thấp")]
-WINDOW = 600  # ký tự mỗi đoạn tiền đề, để vừa giới hạn 512 token của mô hình NLI
+TOP_PREMISES = 2   # mỗi ý chỉ so với 2 đoạn trùng từ nhiều nhất, thay vì mọi đoạn
+BATCH_SIZE = 8
 
 
 @lru_cache(maxsize=1)
@@ -29,17 +33,19 @@ def load_nli(model_name: str = NLI_MODEL):
     labels = {name.lower(): index for index, name in model.config.id2label.items()}
     entail = next(i for name, i in labels.items() if name.startswith("entail"))
 
+    cache: dict[tuple[str, str], float] = {}
+
     def entailment(pairs: list[tuple[str, str]]) -> list[float]:
         """Xác suất tiền đề (đoạn tài liệu) suy ra giả thuyết (câu trả lời)."""
-        scores = []
-        for start in range(0, len(pairs), 16):
-            batch = pairs[start:start + 16]
+        todo = sorted({pair for pair in pairs if pair not in cache}, key=lambda p: len(p[0]) + len(p[1]))
+        for start in range(0, len(todo), BATCH_SIZE):  # gom cặp dài gần nhau để ít đệm
+            batch = todo[start:start + BATCH_SIZE]
             inputs = tokenizer([p for p, _ in batch], [h for _, h in batch], truncation="only_first",
                                max_length=512, padding=True, return_tensors="pt")
-            with torch.no_grad():
-                probs = model(**inputs).logits.softmax(dim=-1)
-            scores += probs[:, entail].tolist()
-        return scores
+            with torch.inference_mode():
+                probs = model(**inputs).logits.softmax(dim=-1)[:, entail].tolist()
+            cache.update(zip(batch, probs))
+        return [cache[pair] for pair in pairs]
 
     return entailment
 
@@ -59,21 +65,24 @@ def split_claims(answer: str) -> list[dict]:
     return claims
 
 
-def windows(text: str, size: int = WINDOW) -> list[str]:
-    from .chunk import split_long
-    return split_long(text, size)
+def overlap(claim: str, text: str) -> float:
+    """Tỷ lệ từ của ý xuất hiện trong đoạn: lọc nhanh trước khi chạy NLI."""
+    words = set(re.findall(r"\w+", claim.lower()))
+    return len(words & set(re.findall(r"\w+", text.lower()))) / max(1, len(words))
 
 
 def support_scores(claims: list[dict], contexts: list[dict], entailment) -> list[float]:
     """Điểm hỗ trợ của mỗi ý = xác suất suy ra cao nhất trên các đoạn nó trích dẫn
-    (nếu không trích dẫn hợp lệ thì xét mọi đoạn đã tìm được)."""
+    (nếu không trích dẫn hợp lệ thì xét các đoạn đã tìm được). Mỗi ý chỉ chạy NLI
+    với TOP_PREMISES đoạn trùng từ nhiều nhất, nên nhanh hơn nhiều trên CPU."""
     pairs, owners = [], []
     for index, claim in enumerate(claims):
         cited = [contexts[n - 1] for n in claim["citations"] if 1 <= n <= len(contexts)]
-        for chunk in cited or contexts:
-            for window in windows(chunk["text"]):
-                pairs.append((window, claim["text"]))
-                owners.append(index)
+        candidates = sorted(cited or contexts, key=lambda c: overlap(claim["text"], c["text"]),
+                            reverse=True)[:TOP_PREMISES]
+        for chunk in candidates:
+            pairs.append((chunk["text"], claim["text"]))
+            owners.append(index)
     scores = [0.0] * len(claims)
     for owner, score in zip(owners, entailment(pairs) if pairs else []):
         scores[owner] = max(scores[owner], score)

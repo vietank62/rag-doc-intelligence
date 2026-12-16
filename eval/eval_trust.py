@@ -12,8 +12,10 @@ Chỉ số chính là AUROC: xác suất một câu đúng được chấm đi�
 Chạy:  python -m eval.eval_trust
 """
 
+import argparse
 import json
 import re
+import time
 
 from src.retrieve import retrieve
 from src.trust import trust_score
@@ -53,7 +55,11 @@ def load_system_answers() -> list[dict]:
 
 
 def main() -> None:
-    questions = [q for q in load_questions() if q["answerable"]]
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--limit", type=int, help="chỉ dùng N câu hỏi đầu (để thử nhanh)")
+    args = parser.parse_args()
+
+    questions = [q for q in load_questions() if q["answerable"]][:args.limit]
     contexts = {q["id"]: retrieve(q["question"], k=5) for q in questions}
 
     samples = []  # (nhóm, nhãn đúng?, id, câu trả lời)
@@ -64,18 +70,23 @@ def main() -> None:
         wrong = perturb(q["answer"])
         if wrong != q["answer"]:
             samples.append(("Sai chi tiết", False, q["id"], wrong))
+    ids = {q["id"] for q in questions}
     for record in load_system_answers():
-        samples.append(("Trả lời thật của hệ thống", record["correctness"] >= 1, record["id"], record["answer"]))
+        if record["id"] in ids:
+            samples.append(("Trả lời thật của hệ thống", record["correctness"] >= 1, record["id"], record["answer"]))
 
-    results = []
+    results, start = [], time.perf_counter()
     for n, (group, label, qid, answer) in enumerate(samples, start=1):
         question = next(q for q in questions if q["id"] == qid)
         # đáp án soạn tay không có [n], nên chỉ tính trích dẫn cho câu trả lời thật
         trust = trust_score(question["question"], answer, contexts[qid],
                             use_citation=group == "Trả lời thật của hệ thống")
         results.append({"group": group, "label": label, "id": qid, "answer": answer, **trust})
-        if n % 20 == 0:
-            print(f"{n}/{len(samples)}")
+        elapsed = time.perf_counter() - start
+        remaining = elapsed / n * (len(samples) - n)
+        print(f"\r{n}/{len(samples)} mẫu, đã chạy {elapsed:.0f}s, còn khoảng {remaining:.0f}s   ",
+              end="", flush=True)
+    print()
 
     def scores(group=None, label=None, key="score"):
         return [(r["score"] if key == "score" else r["components"].get(key)) for r in results
